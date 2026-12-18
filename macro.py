@@ -658,6 +658,7 @@ if IS_WINDOWS:
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetParent.argtypes = [wintypes.HWND]
+    user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
     user32.GetParent.restype = wintypes.HWND
     user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.GetWindowLongW.restype = wintypes.LONG
@@ -1097,8 +1098,22 @@ def build_app(start_hotkeys=True):
             style.configure('Status.TLabel', font=('Segoe UI', 10))
             style.configure('Preview.TLabel', font=CODE_FONT)
 
-            outer = ttk.Frame(root, padding=6)
-            outer.pack(fill='both', expand=True)
+            # ---- กรอบเลื่อนได้ (Canvas + Scrollbar) ----
+            # จอเตี้ย / สเกล 125-150% / ขยายเต็มจอบนเครื่องอื่น: เนื้อหาสูงกว่าจอ -> มีแถบเลื่อน + ลูกกลิ้งเมาส์เลื่อนได้
+            # (เดิม pack ตรงลง root: ส่วนล่างหลุดขอบจอและเลื่อนลงไปดูไม่ได้)
+            holder = ttk.Frame(root)
+            holder.pack(fill='both', expand=True)
+            holder.rowconfigure(0, weight=1)
+            holder.columnconfigure(0, weight=1)
+            self.canvas = tk.Canvas(holder, highlightthickness=0, bd=0, yscrollincrement=30,
+                                    bg=style.lookup('TFrame', 'background') or root.cget('bg'))
+            self.canvas.grid(row=0, column=0, sticky='nsew')
+            self.vbar = ttk.Scrollbar(holder, orient='vertical', command=self.canvas.yview)
+            self.canvas.configure(yscrollcommand=self.vbar.set)
+            outer = self._outer = ttk.Frame(self.canvas, padding=6)
+            self._outer_win = self.canvas.create_window(0, 0, window=outer, anchor='nw')
+            self.canvas.bind('<Configure>', lambda e: self._sync_scroll())
+            root.bind_all('<MouseWheel>', self._on_wheel, add='+')
 
             # ---- แถวบน: สถานะ ----
             top = ttk.Frame(outer)
@@ -1205,10 +1220,10 @@ def build_app(start_hotkeys=True):
             self._lock_actdesc_size()
             sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
             root.update_idletasks()
-            if root.winfo_reqheight() > sh - 80:     # จอเตี้ย (1366x768 / สเกล 150%) -> เริ่มแบบย่อ
-                self.v_compact.set(True)
-                self._toggle_compact()
-                root.update_idletasks()
+            # จอเตี้ย (1366x768 / สเกล 150%): ไม่ย่อหน้าต่างอัตโนมัติแล้ว (เดิมซ่อนแท็บปุ่มทั้งหมด)
+            # -> แสดงครบ สูงเท่าจอ แล้วเลื่อนดูส่วนล่างด้วยลูกกลิ้งเมาส์/แถบเลื่อน (ติ๊ก 'ย่อ' เองได้)
+            self._fit_canvas()
+            root.update_idletasks()
             w = max(root.winfo_reqwidth(), 400)
             root.geometry(f'+{max(sw - w - 20, 0)}+10')
 
@@ -1330,6 +1345,55 @@ def build_app(start_hotkeys=True):
                     w.pack_forget()
                 else:
                     w.pack(fill='both', expand=True, after=self.lbl_status)
+            self._fit_canvas()
+
+        # ------------------------------------------------------ เลื่อนจอ
+        def _max_view_height(self):
+            """ความสูงที่หน้าต่างขอได้โดยไม่ล้นจอ = พื้นที่ทำงาน (ไม่รวมทาสก์บาร์) - แถบชื่อหน้าต่าง - ระยะขอบบน"""
+            work_h = self.root.winfo_screenheight() - 48
+            if IS_WINDOWS:
+                try:
+                    rc = wintypes.RECT()
+                    if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):   # SPI_GETWORKAREA
+                        work_h = rc.bottom - rc.top
+                except Exception:
+                    pass
+            return max(work_h - 10 - 45, 200)
+
+        def _fit_canvas(self):
+            """ขอขนาดหน้าต่างตามเนื้อหา แต่ไม่สูงเกินจอ (ส่วนที่เกินเลื่อนดูได้)"""
+            self.root.update_idletasks()
+            rw, rh = self._outer.winfo_reqwidth(), self._outer.winfo_reqheight()
+            self.canvas.configure(width=rw, height=min(rh, self._max_view_height()))
+            self._sync_scroll()
+
+        def _sync_scroll(self):
+            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+            if cw <= 1:   # ยังไม่วาด -> ใช้ขนาดที่ขอไว้
+                cw, ch = int(self.canvas.cget('width')), int(self.canvas.cget('height'))
+            rh = self._outer.winfo_reqheight()
+            h = max(ch, rh)   # จอสูงพอ -> ยืดเต็ม (แท็บขยายตาม) / จอเตี้ย -> สูงตามเนื้อหาแล้วเลื่อนเอา
+            self.canvas.itemconfigure(self._outer_win, width=cw, height=h)
+            self.canvas.configure(scrollregion=(0, 0, cw, h))
+            if rh > ch + 1:
+                if not self.vbar.winfo_ismapped():
+                    self.vbar.grid(row=0, column=1, sticky='ns')
+            else:
+                if self.vbar.winfo_ismapped():
+                    self.vbar.grid_remove()
+                self.canvas.yview_moveto(0)
+
+        def _on_wheel(self, event):
+            w = event.widget
+            if not isinstance(w, tk.Misc):   # popdown ของ Combobox ส่งมาเป็นชื่อ (str)
+                return
+            try:
+                if w.winfo_toplevel() is not self.root or w.winfo_class() in ('TSpinbox', 'TCombobox', 'Spinbox'):
+                    return   # ลูกกลิ้งบนช่องตัวเลข = ปรับค่า (ไม่เลื่อนหน้า)
+            except Exception:
+                return
+            if self.vbar.winfo_ismapped() and event.delta:
+                self.canvas.yview_scroll(-1 if event.delta > 0 else 1, 'units')
 
         @staticmethod
         def _actinfo_text(ch):
