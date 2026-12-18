@@ -77,6 +77,8 @@ HOVER_DEBOUNCE_MS = 30          # หน่วงพรีวิวตอนช�
 # ---- หน้าต่าง ----
 WINDOW_ALPHA = 1.0        # 0.85 - 1.0 (โปร่งใส)
 ALWAYS_ON_TOP = True
+NO_ACTIVATE_WINDOW = True  # คลิกปุ่มบนหน้าต่างนี้แล้ว IDE ยังเป็นหน้าต่างหลักอยู่ (แบบคีย์บอร์ดบนจอ)
+                          # -> คำสั่งพิมพ์ลง IDE ตรง ๆ ไม่ต้องสลับหน้าต่าง (ช่องตัวเลขยังคลิกพิมพ์ได้ตามปกติ)
 CODE_FONT = ('Consolas', 10)
 UI_FONT = ('Segoe UI', 9)
 
@@ -655,6 +657,12 @@ if IS_WINDOWS:
     user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    user32.SetWindowLongW.restype = wintypes.LONG
     user32.OpenClipboard.argtypes = [wintypes.HWND]
     user32.OpenClipboard.restype = wintypes.BOOL
     user32.GetClipboardData.argtypes = [wintypes.UINT]
@@ -671,6 +679,7 @@ if IS_WINDOWS:
     kernel32.GetConsoleWindow.restype = wintypes.HWND
 
 WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
+GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_APPWINDOW = -20, 0x08000000, 0x00040000
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x1, 0x2
 VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN = 0x10, 0x11, 0x12, 0x5B, 0x5C
 VK_END, VK_RETURN, VK_V, VK_MASK = 0x23, 0x0D, 0x56, 0xE8  # 0xE8 = ปุ่มว่าง ใช้กันเมนู Alt/สลับภาษา
@@ -1034,12 +1043,46 @@ def build_app(start_hotkeys=True):
                         self.v_alias, self.v_opt_act, self.v_opt_dir, self.v_opt_speed):
                 var.trace_add('write', lambda *a: self._live_preview())
             self._on_act_change()
+            self._setup_no_activate()
 
             self.typer.start()
             if start_hotkeys:
                 self._start_hotkeys()
             self.root.after(30, self._poll_queue)
             self.root.after(200, self._poll_foreground)
+
+        # ------------------------------------------------------------ Focus
+        def _setup_no_activate(self):
+            """ตั้งหน้าต่างเป็น WS_EX_NOACTIVATE: คลิกปุ่มแล้ว Windows ไม่ย้าย Focus มาที่หน้าต่างนี้
+            -> IDE ยังเป็น Foreground อยู่ คำสั่งจึงพิมพ์ลงไปตรง ๆ ไม่ต้องพึ่ง SetForegroundWindow ซึ่ง Windows
+               ปฏิเสธได้บ่อย (กะพริบที่ทาสก์บาร์แทน) หรือ Electron (Arduino IDE 2 / VS Code) คืน Focus ให้ตัวแก้โค้ดไม่ทัน
+               (เดิม: คลิกปุ่ม -> หน้าต่างนี้แย่ง Focus -> ต้องสลับกลับ IDE -> คีย์หาย/ไปผิดที่ = "กดแล้วคำสั่งไม่มา")
+            ช่องพิมพ์ตัวเลข (Spinbox/Combobox) จะเปิด Focus ให้เองตอนคลิก จึงยังแก้ค่าด้วยคีย์บอร์ดได้"""
+            if not (IS_WINDOWS and NO_ACTIVATE_WINDOW):
+                return
+            try:
+                self.root.update_idletasks()
+                hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                # WS_EX_APPWINDOW: ยังแสดงปุ่มบนทาสก์บาร์ (NOACTIVATE อย่างเดียวจะซ่อนไป)
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_APPWINDOW)
+                self._frame_hwnd = hwnd
+            except Exception as exc:
+                print('[!] ตั้งหน้าต่างแบบไม่แย่ง Focus ไม่ได้:', exc)
+                return
+            for cls in ('TSpinbox', 'TCombobox', 'TEntry', 'Entry', 'Spinbox'):
+                self.root.bind_class(cls, '<Button-1>', self._activate_for_typing, add='+')
+
+        def _activate_for_typing(self, event):
+            """คลิกช่องตัวเลข -> ดึง Focus มาที่หน้าต่างนี้ชั่วคราวเพื่อพิมพ์ค่าได้ (คลิกปุ่มคำสั่งต่อได้เลย
+            โปรแกรมจะสลับกลับ IDE ล่าสุดให้เองเหมือนเดิม)"""
+            hwnd = getattr(self, '_frame_hwnd', None)
+            if hwnd and user32.GetForegroundWindow() != hwnd:
+                user32.SetForegroundWindow(hwnd)
+            try:
+                event.widget.focus_force()
+            except Exception:
+                pass
 
         # ------------------------------------------------------------ UI
         def _build_ui(self):
